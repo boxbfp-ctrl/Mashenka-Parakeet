@@ -32,6 +32,7 @@ mod transcription_coordinator;
 mod transcription_hook;
 mod tray;
 mod tray_i18n;
+mod trial_panel;
 mod utils;
 pub mod webkit_renderer;
 
@@ -277,7 +278,16 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                     }
                 );
                 if opens_window {
-                    show_main_window(tray.app_handle());
+                    let app = tray.app_handle();
+                    if settings::is_trial_build()
+                        && settings::get_settings(app).onboarding_completed
+                    {
+                        if let Err(error) = trial_panel::show_trial_panel(app) {
+                            log::error!("{error}");
+                        }
+                    } else {
+                        show_main_window(app);
+                    }
                 }
             });
     }
@@ -289,7 +299,13 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     let tray = tray_builder
         .on_menu_event(|app, event| match event.id.as_ref() {
             "settings" => {
-                show_main_window(app);
+                if settings::is_trial_build() && settings::get_settings(app).onboarding_completed {
+                    if let Err(error) = trial_panel::show_trial_panel(app) {
+                        log::error!("{error}");
+                    }
+                } else {
+                    show_main_window(app);
+                }
             }
             "secure_input_warning" => {
                 // Full explanation lives in the settings-window banner
@@ -762,6 +778,9 @@ pub fn run(cli_args: CliArgs) {
             is_no_tray_flag_set,
             commands::cancel_operation,
             commands::is_portable,
+            commands::trial_toggle_dictation,
+            commands::trial_cancel_operation,
+            commands::trial_hide_panel,
             commands::is_update_checks_locked,
             commands::get_app_dir_path,
             commands::get_app_settings,
@@ -832,6 +851,7 @@ pub fn run(cli_args: CliArgs) {
             managers::transcription::StreamPhaseEvent,
             transcription_coordinator::RecordingStateEvent,
             actions::TranscriptionCompleteEvent,
+            actions::TrialTranscriptionFinishedEvent,
             notices::NoticesChanged,
         ]);
 
@@ -1105,6 +1125,7 @@ pub fn run(cli_args: CliArgs) {
             app.manage(TranscriptionCoordinator::new(app_handle.clone()));
 
             initialize_core_logic(&app_handle);
+            trial_panel::create_trial_panel(&app_handle);
 
             // Secure Input monitor (macOS): detects stuck secure input that
             // silently blocks keyed shortcuts, warns the user, and activates
@@ -1116,7 +1137,8 @@ pub fn run(cli_args: CliArgs) {
             // can do a single atomic load instead of reading the Tauri store.
             // Kept in sync by shortcut::change_overlay_style_setting.
             overlay::update_overlay_enabled_cache(
-                settings.overlay_style != settings::OverlayStyle::None,
+                !settings::is_trial_build()
+                    && settings.overlay_style != settings::OverlayStyle::None,
             );
 
             // Pre-warm GPU/accelerator enumeration on a background thread. The first
@@ -1137,8 +1159,16 @@ pub fn run(cli_args: CliArgs) {
 
             // Permission onboarding always opens the window.
             let should_force_show = should_force_show_permissions_window(&app_handle);
-            if should_force_show || !tray::starts_hidden(&settings, &cli_args) {
+            let should_show_main = should_force_show
+                || !settings.onboarding_completed
+                || (!settings::is_trial_build() && !tray::starts_hidden(&settings, &cli_args));
+            if should_show_main {
                 show_main_window(&app_handle);
+            }
+            if settings::is_trial_build() && settings.onboarding_completed {
+                if let Err(error) = trial_panel::show_trial_panel(&app_handle) {
+                    log::error!("{error}");
+                }
             }
 
             // Handy wasn't running, so no single-instance callback handles this flag; do it here (#2554).
@@ -1213,7 +1243,13 @@ pub fn run(cli_args: CliArgs) {
             if !window_visible {
                 tray::recreate_tray_icon(app);
             }
-            show_main_window(app);
+            if settings::is_trial_build() {
+                if let Err(error) = trial_panel::show_trial_panel(app) {
+                    log::error!("{error}");
+                }
+            } else {
+                show_main_window(app);
+            }
         }
         // No transcription teardown on exit: transcribe.cpp runs only in the
         // worker process, which exits by itself as soon as this process's end

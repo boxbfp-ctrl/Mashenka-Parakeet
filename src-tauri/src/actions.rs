@@ -50,6 +50,17 @@ pub struct TranscriptionCompleteEvent {
     pub wait_seconds: f64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
+pub struct TrialTranscriptionFinishedEvent {
+    pub text: Option<String>,
+}
+
+fn emit_trial_transcription_finished(app: &AppHandle, text: Option<String>) {
+    if let Err(e) = (TrialTranscriptionFinishedEvent { text }).emit(app) {
+        warn!("Failed to emit trial transcription result: {e}");
+    }
+}
+
 fn emit_transcription_complete(
     app: &AppHandle,
     outcome: TranscriptionOutcome,
@@ -85,6 +96,12 @@ fn finish_without_text(
     sample_count: usize,
     stop_time: Instant,
 ) {
+    if crate::settings::is_trial_build() {
+        emit_trial_transcription_finished(app, None);
+        utils::hide_recording_overlay(app);
+        set_tray_state(app, TrayIconState::Idle);
+        return;
+    }
     if input_silent {
         warn!("The microphone sent only digital silence; nothing was transcribed");
         notices::raise(
@@ -108,12 +125,17 @@ const POST_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bumped per recording session, so a late paste from an earlier session
 /// doesn't reset the tray or hide the overlay of a newer one.
 static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
+static TRIAL_RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
+const TRIAL_RECORDING_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// Drop guard that finishes the transcription pipeline, including immediate
 /// model unloading on early exits.
 struct FinishGuard(AppHandle, Arc<TranscriptionManager>);
 impl Drop for FinishGuard {
     fn drop(&mut self) {
+        if crate::settings::is_trial_build() {
+            shortcut::unregister_cancel_shortcut(&self.0);
+        }
         self.1.maybe_unload_immediately("transcription session");
         if let Some(c) = self.0.try_state::<TranscriptionCoordinator>() {
             c.notify_processing_finished();
@@ -677,6 +699,20 @@ impl ShortcutAction for TranscribeAction {
         if recording_error.is_none() {
             // Dynamically register the cancel shortcut in a separate task to avoid deadlock
             shortcut::register_cancel_shortcut(app);
+            if crate::settings::is_trial_build() {
+                let session = TRIAL_RECORDING_SESSION.fetch_add(1, Ordering::SeqCst) + 1;
+                let app_handle = app.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(TRIAL_RECORDING_LIMIT);
+                    if TRIAL_RECORDING_SESSION.load(Ordering::SeqCst) == session
+                        && app_handle
+                            .state::<Arc<AudioRecordingManager>>()
+                            .is_recording()
+                    {
+                        utils::cancel_current_operation(&app_handle);
+                    }
+                });
+            }
         } else {
             // Starting failed (for example due to blocked microphone permissions).
             // Revert UI state so we don't stay stuck in the recording overlay.
@@ -698,13 +734,18 @@ impl ShortcutAction for TranscribeAction {
     }
 
     fn stop(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
+        if crate::settings::is_trial_build() {
+            TRIAL_RECORDING_SESSION.fetch_add(1, Ordering::SeqCst);
+        }
         // Prevent a slow microphone from emitting a ready event or start chime
         // after the user has already requested stop.
         app.state::<Arc<AudioRecordingManager>>()
             .invalidate_recording_readiness();
 
         // Unregister the cancel shortcut when transcription stops
-        shortcut::unregister_cancel_shortcut(app);
+        if !crate::settings::is_trial_build() {
+            shortcut::unregister_cancel_shortcut(app);
+        }
 
         let stop_time = Instant::now();
         debug!("TranscribeAction::stop called for binding: {}", binding_id);
@@ -736,7 +777,8 @@ impl ShortcutAction for TranscribeAction {
         play_feedback_sound(app, SoundType::Stop);
 
         let binding_id = binding_id.to_string(); // Clone binding_id for the async task
-        let post_process = self.post_process;
+        let trial_build = crate::settings::is_trial_build();
+        let post_process = self.post_process && !trial_build;
         let cancel_generation = rm.cancel_generation();
 
         tauri::async_runtime::spawn(async move {
@@ -772,15 +814,19 @@ impl ShortcutAction for TranscribeAction {
                     tm.cancel_stream();
                     finish_without_text(&ah, input_silent, 0, stop_time);
                 } else {
-                    // Save WAV concurrently with transcription
                     let sample_count = samples.len();
-                    let file_name = format!("handy-{}.wav", chrono::Utc::now().timestamp());
-                    let wav_path = hm.recordings_dir().join(&file_name);
-                    let wav_path_for_verify = wav_path.clone();
-                    let samples_for_wav = samples.clone();
-                    let wav_handle = tauri::async_runtime::spawn_blocking(move || {
-                        crate::audio_toolkit::save_wav_file(&wav_path, &samples_for_wav)
-                    });
+                    let (file_name, wav_path, wav_handle) = if trial_build {
+                        (None, None, None)
+                    } else {
+                        let file_name = format!("handy-{}.wav", chrono::Utc::now().timestamp());
+                        let wav_path = hm.recordings_dir().join(&file_name);
+                        let wav_path_for_verify = wav_path.clone();
+                        let samples_for_wav = samples.clone();
+                        let wav_handle = tauri::async_runtime::spawn_blocking(move || {
+                            crate::audio_toolkit::save_wav_file(&wav_path, &samples_for_wav)
+                        });
+                        (Some(file_name), Some(wav_path_for_verify), Some(wav_handle))
+                    };
 
                     // Transcribe concurrently with WAV save: the live decode's
                     // result when it has one (all audio was already fed to it),
@@ -789,28 +835,27 @@ impl ShortcutAction for TranscribeAction {
                     let transcription_time = Instant::now();
                     let transcription_result = tm.transcribe_recording(samples);
 
-                    // Await WAV save and verify
-                    let wav_saved = match wav_handle.await {
-                        Ok(Ok(())) => {
-                            match crate::audio_toolkit::verify_wav_file(
-                                &wav_path_for_verify,
-                                sample_count,
-                            ) {
-                                Ok(()) => true,
-                                Err(e) => {
-                                    error!("WAV verification failed: {}", e);
-                                    false
+                    let wav_saved = match (wav_handle, wav_path.as_ref()) {
+                        (Some(handle), Some(path)) => match handle.await {
+                            Ok(Ok(())) => {
+                                match crate::audio_toolkit::verify_wav_file(path, sample_count) {
+                                    Ok(()) => true,
+                                    Err(e) => {
+                                        error!("WAV verification failed: {}", e);
+                                        false
+                                    }
                                 }
                             }
-                        }
-                        Ok(Err(e)) => {
-                            error!("Failed to save WAV file: {}", e);
-                            false
-                        }
-                        Err(e) => {
-                            error!("WAV save task panicked: {}", e);
-                            false
-                        }
+                            Ok(Err(e)) => {
+                                error!("Failed to save WAV file: {}", e);
+                                false
+                            }
+                            Err(e) => {
+                                error!("WAV save task panicked: {}", e);
+                                false
+                            }
+                        },
+                        _ => false,
                     };
 
                     if rm.was_cancelled_since(cancel_generation) {
@@ -825,11 +870,18 @@ impl ShortcutAction for TranscribeAction {
                             text: transcription,
                             language,
                         }) => {
-                            debug!(
-                                "Transcription completed in {:?}: '{}'",
-                                transcription_time.elapsed(),
-                                utils::redact_text(&transcription)
-                            );
+                            if trial_build {
+                                debug!(
+                                    "Trial transcription completed in {:?}",
+                                    transcription_time.elapsed()
+                                );
+                            } else {
+                                debug!(
+                                    "Transcription completed in {:?}: '{}'",
+                                    transcription_time.elapsed(),
+                                    utils::redact_text(&transcription)
+                                );
+                            }
 
                             if post_process {
                                 if use_streaming_overlay {
@@ -859,33 +911,50 @@ impl ShortcutAction for TranscribeAction {
 
                             // Save to history if WAV was saved
                             if wav_saved {
-                                if let Err(err) = hm.save_entry(
-                                    file_name,
-                                    transcription,
-                                    post_process,
-                                    processed.post_processed_text.clone(),
-                                    processed.post_process_prompt.clone(),
-                                    language,
-                                ) {
-                                    error!("Failed to save history entry: {}", err);
+                                if let Some(file_name) = file_name {
+                                    if let Err(err) = hm.save_entry(
+                                        file_name,
+                                        transcription,
+                                        post_process,
+                                        processed.post_processed_text.clone(),
+                                        processed.post_process_prompt.clone(),
+                                        language,
+                                    ) {
+                                        error!("Failed to save history entry: {}", err);
+                                    }
                                 }
                             }
 
                             // The user's hook only changes what gets pasted;
                             // history above keeps the text as produced.
-                            let Some(final_text) = complete_unless_cancelled(
-                                crate::transcription_hook::apply(&ah, processed.final_text),
-                                || rm.was_cancelled_since(cancel_generation),
-                            )
-                            .await
-                            else {
-                                debug!("Transcription operation cancelled during hook");
-                                utils::hide_recording_overlay(&ah);
-                                set_tray_state(&ah, TrayIconState::Idle);
-                                return;
+                            let final_text = if trial_build {
+                                processed.final_text
+                            } else {
+                                let Some(final_text) = complete_unless_cancelled(
+                                    crate::transcription_hook::apply(&ah, processed.final_text),
+                                    || rm.was_cancelled_since(cancel_generation),
+                                )
+                                .await
+                                else {
+                                    debug!("Transcription operation cancelled during hook");
+                                    utils::hide_recording_overlay(&ah);
+                                    set_tray_state(&ah, TrayIconState::Idle);
+                                    return;
+                                };
+                                final_text
                             };
 
-                            if final_text.is_empty() {
+                            if trial_build {
+                                if rm.was_cancelled_since(cancel_generation) {
+                                    debug!("Trial transcription cancelled before result delivery");
+                                    return;
+                                }
+                                emit_trial_transcription_finished(
+                                    &ah,
+                                    (!final_text.is_empty()).then_some(final_text),
+                                );
+                                set_tray_state(&ah, TrayIconState::Idle);
+                            } else if final_text.is_empty() {
                                 finish_without_text(&ah, input_silent, sample_count, stop_time);
                             } else {
                                 let ah_clone = ah.clone();
@@ -999,6 +1068,13 @@ impl ShortcutAction for TranscribeAction {
                                 return;
                             }
 
+                            if trial_build {
+                                error!("Trial transcription failed");
+                                emit_trial_transcription_finished(&ah, None);
+                                set_tray_state(&ah, TrayIconState::Idle);
+                                return;
+                            }
+
                             error!("Transcription failed: {}", err);
                             notices::raise(
                                 &ah,
@@ -1010,15 +1086,17 @@ impl ShortcutAction for TranscribeAction {
                             );
                             // Save entry with empty text so user can retry
                             if wav_saved {
-                                if let Err(save_err) = hm.save_entry(
-                                    file_name,
-                                    String::new(),
-                                    post_process,
-                                    None,
-                                    None,
-                                    None,
-                                ) {
-                                    error!("Failed to save failed history entry: {}", save_err);
+                                if let Some(file_name) = file_name {
+                                    if let Err(save_err) = hm.save_entry(
+                                        file_name,
+                                        String::new(),
+                                        post_process,
+                                        None,
+                                        None,
+                                        None,
+                                    ) {
+                                        error!("Failed to save failed history entry: {}", save_err);
+                                    }
                                 }
                             }
                             set_tray_state(&ah, TrayIconState::Idle);
@@ -1038,7 +1116,11 @@ impl ShortcutAction for TranscribeAction {
                 utils::hide_recording_overlay(&ah);
                 set_tray_state(&ah, TrayIconState::Idle);
                 if !rm.was_cancelled_since(cancel_generation) {
-                    emit_transcription_complete(&ah, TranscriptionOutcome::Empty, 0, stop_time);
+                    if trial_build {
+                        emit_trial_transcription_finished(&ah, None);
+                    } else {
+                        emit_transcription_complete(&ah, TranscriptionOutcome::Empty, 0, stop_time);
+                    }
                 }
             }
         });

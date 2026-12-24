@@ -608,6 +608,14 @@ fn default_update_checks_enabled() -> bool {
     true
 }
 
+fn default_selected_model() -> String {
+    if is_trial_build() {
+        "parakeet-tdt-0.6b-v3".to_string()
+    } else {
+        String::new()
+    }
+}
+
 fn default_show_whats_new_on_update() -> bool {
     true
 }
@@ -956,6 +964,10 @@ fn ensure_post_process_defaults(settings: &mut AppSettings) -> bool {
 
 pub const SETTINGS_STORE_PATH: &str = "settings_store.json";
 
+pub const fn is_trial_build() -> bool {
+    option_env!("HANDY_DISABLE_UPDATER") == Some("1")
+}
+
 pub fn get_default_settings() -> AppSettings {
     #[cfg(target_os = "windows")]
     let default_shortcut = "ctrl+space";
@@ -1021,7 +1033,7 @@ pub fn get_default_settings() -> AppSettings {
         update_checks_enabled: default_update_checks_enabled(),
         show_whats_new_on_update: default_show_whats_new_on_update(),
         whats_new_last_seen_version: default_whats_new_last_seen_version(),
-        selected_model: "".to_string(),
+        selected_model: default_selected_model(),
         onboarding_completed: false,
         always_on_microphone: false,
         spoken_languages: Vec::new(),
@@ -1170,6 +1182,29 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
 
     if ensure_post_process_defaults(&mut settings) {
         store.set("settings", serde_json::to_value(&settings).unwrap());
+    }
+
+    if is_trial_build() {
+        let mut trial_settings_changed = false;
+        if settings.selected_model != "parakeet-tdt-0.6b-v3" {
+            settings.selected_model = "parakeet-tdt-0.6b-v3".to_string();
+            trial_settings_changed = true;
+        }
+        if settings.always_on_microphone {
+            settings.always_on_microphone = false;
+            trial_settings_changed = true;
+        }
+        if settings.update_checks_enabled {
+            settings.update_checks_enabled = false;
+            trial_settings_changed = true;
+        }
+        if settings.selected_language != "auto" {
+            settings.selected_language = "auto".to_string();
+            trial_settings_changed = true;
+        }
+        if trial_settings_changed {
+            store.set("settings", serde_json::to_value(&settings).unwrap());
+        }
     }
 
     settings
@@ -1475,7 +1510,7 @@ pub fn update_checks_forced_disabled() -> bool {
     static IS_UPDATER_DISABLED: OnceLock<bool> = OnceLock::new();
     *IS_UPDATER_DISABLED.get_or_init(|| {
         utils::env_flag_enabled("HANDY_DISABLE_UPDATER")
-            || option_env!("HANDY_DISABLE_UPDATER") == Some("1")
+            || is_trial_build()
             || !self_update_possible()
     })
 }
@@ -1488,10 +1523,17 @@ pub fn update_checks_effectively_enabled(settings: &AppSettings) -> bool {
     settings.update_checks_enabled && !update_checks_forced_disabled()
 }
 
-pub fn write_settings(app: &AppHandle, settings: AppSettings) {
+pub fn write_settings(app: &AppHandle, mut settings: AppSettings) {
     let store = app
         .store(crate::portable::store_path(SETTINGS_STORE_PATH))
         .expect("Failed to initialize store");
+
+    if is_trial_build() {
+        settings.selected_model = "parakeet-tdt-0.6b-v3".to_string();
+        settings.always_on_microphone = false;
+        settings.update_checks_enabled = false;
+        settings.selected_language = "auto".to_string();
+    }
 
     store.set("settings", serde_json::to_value(&settings).unwrap());
 }

@@ -1044,7 +1044,7 @@ impl TranscriptionManager {
 
         if final_result.is_empty() {
             info!("Transcription result is empty");
-        } else {
+        } else if !crate::settings::is_trial_build() {
             info!(
                 "Transcription result: {}",
                 crate::utils::redact_text(&final_result)

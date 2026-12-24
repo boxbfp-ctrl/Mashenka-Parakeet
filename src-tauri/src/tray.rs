@@ -686,7 +686,7 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
         app,
         "copy_last_transcript",
         &strings.copy_last_transcript,
-        true,
+        !settings::is_trial_build(),
         None::<&str>,
     )?;
     let quit_i = MenuItem::with_id(app, "quit", &strings.quit, true, quit_accelerator)?;

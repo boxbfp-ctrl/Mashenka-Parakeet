@@ -24,6 +24,43 @@ pub fn is_portable() -> bool {
 
 #[tauri::command]
 #[specta::specta]
+pub fn trial_toggle_dictation(app: AppHandle) -> Result<(), String> {
+    if !crate::settings::is_trial_build() {
+        return Err("Trial panel is unavailable in this build".into());
+    }
+
+    let recording = app.state::<std::sync::Arc<crate::managers::audio::AudioRecordingManager>>();
+    let transcription =
+        app.state::<std::sync::Arc<crate::managers::transcription::TranscriptionManager>>();
+    if !recording.is_recording() && transcription.job_active() {
+        return Err("Transcription is already in progress".into());
+    }
+
+    crate::signal_handle::send_transcription_input(&app, "transcribe", "Trial panel");
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn trial_cancel_operation(app: AppHandle) -> Result<(), String> {
+    if !crate::settings::is_trial_build() {
+        return Err("Trial panel is unavailable in this build".into());
+    }
+    crate::utils::cancel_current_operation(&app);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn trial_hide_panel(app: AppHandle) -> Result<(), String> {
+    if !crate::settings::is_trial_build() {
+        return Err("Trial panel is unavailable in this build".into());
+    }
+    crate::trial_panel::hide_trial_panel(&app)
+}
+
+#[tauri::command]
+#[specta::specta]
 pub fn is_update_checks_locked() -> bool {
     update_checks_forced_disabled()
 }
@@ -203,5 +240,12 @@ pub fn complete_onboarding(app: AppHandle) -> Result<(), String> {
     let mut settings = crate::settings::get_settings(&app);
     settings.onboarding_completed = true;
     crate::settings::write_settings(&app, settings);
+    if crate::settings::is_trial_build() {
+        if let Some(main) = app.get_webview_window("main") {
+            main.hide()
+                .map_err(|error| format!("Failed to hide onboarding window: {error}"))?;
+        }
+        crate::trial_panel::show_trial_panel(&app)?;
+    }
     Ok(())
 }
