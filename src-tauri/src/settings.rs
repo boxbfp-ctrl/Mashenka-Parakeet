@@ -964,7 +964,7 @@ fn ensure_post_process_defaults(settings: &mut AppSettings) -> bool {
 
 pub const SETTINGS_STORE_PATH: &str = "settings_store.json";
 
-pub const fn is_trial_build() -> bool {
+pub fn is_trial_build() -> bool {
     option_env!("HANDY_DISABLE_UPDATER") == Some("1")
 }
 
