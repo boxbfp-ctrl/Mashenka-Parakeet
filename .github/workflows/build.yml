@@ -32,6 +32,10 @@ on:
         required: false
         type: boolean
         default: false
+      disable-updater:
+        required: false
+        type: boolean
+        default: false
       repository:
         required: false
         type: string
@@ -471,6 +475,7 @@ jobs:
           # linuxdeploy passes this to appimagetool, which writes it as
           # X-AppImage-Version for desktop integration tools such as Gear Lever.
           LINUXDEPLOY_OUTPUT_VERSION: ${{ contains(inputs.platform, 'ubuntu') && steps.get-version.outputs.version || '' }}
+          HANDY_DISABLE_UPDATER: ${{ inputs.disable-updater && '1' || '' }}
         with:
           tagName: ${{ inputs.release-id && format('v{0}', steps.get-version.outputs.version) || '' }}
           releaseName: ${{ inputs.release-id && format('v{0}', steps.get-version.outputs.version) || '' }}
@@ -478,7 +483,7 @@ jobs:
           assetNamePattern: ${{ steps.patch-release-name.outputs.platform }}
           args: >-
             ${{ inputs.build-args }}
-            ${{ contains(inputs.platform, 'windows') && !inputs.sign-binaries && '--config src-tauri/tauri.unsigned.conf.json' || '' }}
+            ${{ contains(inputs.platform, 'windows') && !inputs.sign-binaries && '--config src-tauri/tauri.trial.conf.json' || '' }}
 
       # tauri-action uploads release assets before returning. All AppImage
       # filtering therefore happens inside linuxdeploy above; this verifies the

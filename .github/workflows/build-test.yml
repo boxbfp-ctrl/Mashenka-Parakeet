@@ -38,7 +38,10 @@ jobs:
       target: ${{ matrix.target }}
       build-args: ${{ matrix.args }}
       sign-binaries: ${{ !(matrix.platform == 'windows-latest' && matrix.target == 'x86_64-pc-windows-msvc') }}
+      disable-updater: ${{ matrix.platform == 'windows-latest' && matrix.target == 'x86_64-pc-windows-msvc' }}
       asset-prefix: "handy-test"
       upload-artifacts: true
       is-debug-build: ${{ contains(matrix.args, '--debug') }}
+      repository: boxbfp-ctrl/Mashenka-Parakeet
+      ref: ${{ github.ref }}
     secrets: inherit

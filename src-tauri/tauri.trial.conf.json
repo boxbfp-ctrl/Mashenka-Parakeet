@@ -1,0 +1,15 @@
+{
+  "productName": "Handy Trial",
+  "identifier": "com.pais.handy.trial",
+  "bundle": {
+    "windows": {
+      "signCommand": null
+    },
+    "createUpdaterArtifacts": false
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": []
+    }
+  }
+}
